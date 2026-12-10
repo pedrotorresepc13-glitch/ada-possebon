@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import { setup, type Client, type Harness } from './helpers.ts';
 import { graphMailPage } from '../apps/api/src/services/graph-mail.ts';
 import { GraphMailboxClient } from '../apps/api/src/services/graph-live.ts';
@@ -149,6 +150,47 @@ it('consulta direta Graph recusa nextLink de outra caixa sem fazer chamada subse
   expect(fetcher).not.toHaveBeenCalled();
 });
 
+it('envio externo exige conta habilitada e confirmação humana, sem reenvio',async()=>{
+  const ctx=await h.d.sessions.resolveContext(9001,1,'admin');
+  const other=await h.d.sessions.resolveContext(9002,1,'other');
+  const conv=await h.d.conversations.create(ctx,'Email');
+  const created=await admin.post('/admin/email/accounts',{kind:'email_graph',label:'Graph envio',unit_id:1,allowed_user_ids:[9001],config:{graph_sync:true,graph_auth:'app_only',username:'fixture@example.com',tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d',graph_client_id:'b047f728-7449-4db8-8128-8e25ce6d7f7d'},secret:'fixture-app'});
+  expect(created.status).toBe(201);
+  const accountId=created.json.id;
+  const input={accountId,kind:'new',to:['recipient@example.com'],subject:'Assunto',body:'Mensagem de teste'};
+  const fetcher=vi.fn<typeof fetch>();vi.stubGlobal('fetch',fetcher);
+  try{
+    await expect(h.d.email.actions.propose(ctx,conv.id,randomUUID(),input)).rejects.toThrow(/habilitado/);
+    await h.d.email.actions.setSending(ctx,accountId,true);
+    const proposal=await h.d.email.actions.propose(ctx,conv.id,randomUUID(),input);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(await h.d.email.actions.preview(ctx,conv.id,proposal.id)).toContain('APROVAR ENVIO '+proposal.id);
+    await expect(h.d.email.actions.approve(other,conv.id,proposal.id)).rejects.toThrow();
+    expect(fetcher).not.toHaveBeenCalled();
+    fetcher.mockResolvedValueOnce(Response.json({access_token:'fixture'})).mockResolvedValueOnce(new Response(null,{status:202}));
+    const approved=await admin.post('/chat',{conversationId:conv.id,message:'APROVAR ENVIO '+proposal.id});
+    expect(approved.json.message.content).toContain('HTTP 202');
+    expect(String(fetcher.mock.calls[1]?.[0])).toContain('/sendMail');
+    expect(JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body))).toMatchObject({message:{subject:'Assunto',toRecipients:[{emailAddress:{address:'recipient@example.com'}}]},saveToSentItems:true});
+    expect(await h.d.email.actions.approve(ctx,conv.id,proposal.id)).toContain('já foi aceito');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  }finally{vi.unstubAllGlobals();}
+});
+
+it('monitor de e-mail exige ativação e pertence à identidade e unidade da proposta',async()=>{
+  const ctx=await h.d.sessions.resolveContext(9001,1,'admin');
+  const other=await h.d.sessions.resolveContext(9002,1,'other');
+  const conv=await h.d.conversations.create(ctx,'Monitor email');
+  const created=await admin.post('/admin/email/accounts',{kind:'email_graph',label:'Graph monitor',unit_id:1,allowed_user_ids:[9001],config:{graph_sync:true,graph_auth:'app_only',username:'fixture@example.com',tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d',graph_client_id:'b047f728-7449-4db8-8128-8e25ce6d7f7d'},secret:'fixture-app'});
+  const p=await h.d.email.actions.proposeWatch(ctx,conv.id,randomUUID(),{accountId:created.json.id,label:'Contratos',keywords:['contrato']});
+  expect((await h.d.email.actions.listWatches(ctx)).find(w=>w.id===p.id)?.state).toBe('pending');
+  await expect(h.d.email.actions.controlWatch(other,p.id,true)).rejects.toThrow();
+  expect(await h.d.email.actions.controlWatch(ctx,p.id,true)).toContain('ativado');
+  expect((await h.d.email.actions.listWatches(ctx)).find(w=>w.id===p.id)?.state).toBe('active');
+  await h.d.email.actions.controlWatch(ctx,p.id,false);
+  expect((await h.d.email.actions.listWatches(ctx)).find(w=>w.id===p.id)?.state).toBe('paused');
+});
+
 async function upload(sourceId: string, name: string, content: string | Buffer) {
   const boundary = '----ada' + Math.random().toString(16).slice(2);
   const body = Buffer.concat([
@@ -262,7 +304,7 @@ describe('contas de e-mail', () => {
     expect(t.json.message).toMatch(/OAuth/);
   });
 
-  it('envio externo é impossível nesta versão (restrição do banco)', async () => {
+  it('envio externo permanece bloqueado para contas sem aplicação Graph autorizada (restrição do banco)', async () => {
     await expect(h.d.db.query(`UPDATE ada.integration_account SET sending_enabled = true`)).rejects.toThrow();
   });
 

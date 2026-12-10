@@ -564,6 +564,7 @@ export async function buildApp(d: Deps): Promise<FastifyInstance> {
     return d.email.create(ctx, body(req));
   });
   route('POST', '/admin/email/accounts/:id/test', 'admin', (req, _r, ctx) => d.email.test(ctx, params(req).id!));
+  route('POST','/admin/email/accounts/:id/sending','admin',(req,_r,ctx)=>d.email.actions.setSending(ctx,params(req).id!,z.object({enabled:z.boolean()}).strict().parse(body(req)).enabled));
   route('POST', '/admin/email/accounts/:id/sync', 'admin', (req, _r, ctx) => d.email.syncGraph(ctx, params(req).id!));
   route('GET', '/email/accounts', 'user', (_req, _r, ctx) => d.email.readableGraphAccounts(ctx));
   route('GET', '/email/accounts/:id/messages', 'user', (req, _r, ctx) => d.email.readGraph(ctx, params(req).id!));

@@ -21,6 +21,7 @@ export async function runCycle(d: Deps, workerId: string): Promise<CycleResult> 
   const documents = await d.knowledge.processPending(5);
   await d.watches.runDue(15);
   await d.email.tickGraph().catch(() => d.log.warn({}, 'falha ao agendar sincronização Microsoft Graph'));
+  await d.email.actions.tickWatches().catch(()=>d.log.warn({},'falha ao agendar acompanhamento de e-mails'));
   await d.institutionalStudy.runDue();
   await d.brainCoverage.tick().catch((error: unknown) => {
     d.log.warn({ err: error }, 'falha ao atualizar a cobertura do cérebro');

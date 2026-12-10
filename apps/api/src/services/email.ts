@@ -7,6 +7,7 @@ import { audit } from '../audit.ts';
 import { invalid, notFound } from '../errors.ts';
 import { graphMailPage } from './graph-mail.ts';
 import { GraphLiveService } from './graph-live.ts';
+import { MailActions } from './mail-actions.ts';
 
 export const EmailAccountInput = z
   .object({
@@ -109,7 +110,8 @@ export function imapLoginTest(host: string, port: number, username: string, pass
 export class EmailService {
   private nextGraphPoll = 0;
   readonly live: GraphLiveService;
-  constructor(private readonly d: Deps) { this.live = new GraphLiveService(d); }
+  readonly actions: MailActions;
+  constructor(private readonly d: Deps) { this.live = new GraphLiveService(d); this.actions=new MailActions(d); }
 
   private cacheKey(id: string) { return 'mail:graph:' + id; }
 
@@ -253,6 +255,7 @@ export class EmailService {
 
   async test(ctx: AuthContext, id: string) {
     const a = await this.row(id);
+    if(!ctx.allowedUnitIds.includes(a.unit_id)||(a.kind==='email_graph'&&a.config.graph_auth==='app_only'&&!this.canUserRead(ctx,a)))throw notFound('Conta');
     let ok = false;
     let message: string;
     if (a.kind === 'email_graph' && a.config.graph_auth === 'app_only') {
@@ -279,10 +282,13 @@ export class EmailService {
   }
 
   async remove(ctx: AuthContext, id: string) {
-    await this.row(id);
+    const account=await this.row(id);
+    if(!ctx.allowedUnitIds.includes(account.unit_id))throw notFound('Conta');
     await this.d.db.tx(async q => {
-      await q.query(`UPDATE ada.integration_account SET deleted_at = now(), secret_enc = NULL, watermark = NULL, status = 'desabilitado' WHERE id = $1`, [id]);
+      await q.query(`UPDATE ada.integration_account SET deleted_at = now(), secret_enc = NULL, watermark = NULL, sending_enabled=false, status = 'desabilitado' WHERE id = $1`, [id]);
       await q.query('DELETE FROM ada.app_setting WHERE key=$1', [this.cacheKey(id)]);
+      await q.query("UPDATE ada.email_action SET state='cancelled',updated_at=now() WHERE account_id=$1 AND state='pending'",[id]);
+      await q.query("UPDATE ada.email_watch SET state='paused',updated_at=now() WHERE account_id=$1 AND state='active'",[id]);
     });
     await audit(this.d.db, { actor: ctx.systemUserId, unit: ctx.activeUnitId, action: 'email.conta_removida', targetType: 'integration_account', targetId: id, outcome: 'ok' });
   }

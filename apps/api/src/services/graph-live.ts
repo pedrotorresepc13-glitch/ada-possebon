@@ -90,6 +90,33 @@ export class GraphMailboxClient {
     const data=page(message).parse(await res.json());
     return {messages:data.value,next:data['@odata.nextLink']?this.listCursor(data['@odata.nextLink'],options.folder).href:undefined};
   }
+  async incomingWindow(start:string,end:string,next?:string){
+    const url=next?this.listCursor(next,'inbox'):this.url('/mailFolders/inbox/messages');
+    if(!next){
+      url.searchParams.set('$select',previewSelect);
+      url.searchParams.set('$top','20');
+      url.searchParams.set('$filter','receivedDateTime ge '+new Date(start).toISOString()+' and receivedDateTime lt '+new Date(end).toISOString());
+      url.searchParams.set('$orderby','receivedDateTime asc');
+    }
+    const data=page(message).parse(await (await this.response(url)).json());
+    return {messages:data.value,next:data['@odata.nextLink']?this.listCursor(data['@odata.nextLink'],'inbox').href:undefined};
+  }
+  // Writes are called only after a persisted user approval; never auto-retry a POST.
+  async submitApproved(input:{kind:'new'|'reply'|'forward';messageId?:string;to:string[];cc:string[];bcc:string[];subject:string;body:string;files:{name:string;contentType:string;bytes:Buffer}[]}){
+    const addresses=(values:string[])=>values.map(address=>({emailAddress:{address}}));
+    const url=this.url(input.kind==='new'?'/sendMail':'/messages/'+segment(input.messageId??'')+(input.kind==='reply'?'/reply':'/forward'));
+    const payload=input.kind==='new'?{message:{subject:input.subject,body:{contentType:'Text',content:input.body},
+      toRecipients:addresses(input.to),ccRecipients:addresses(input.cc),bccRecipients:addresses(input.bcc),
+      attachments:input.files.map(f=>({'@odata.type':'#microsoft.graph.fileAttachment',name:f.name,contentType:f.contentType,contentBytes:f.bytes.toString('base64')}))},saveToSentItems:true}
+      :input.kind==='reply'?{comment:input.body}:{comment:input.body,toRecipients:addresses(input.to)};
+    const token=await this.token();
+    try{
+      const res=await this.fetcher(url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),
+        headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      await res.body?.cancel();
+      return {httpStatus:res.status,accepted:res.status===202,uncertain:res.status>=500||res.status===408};
+    }catch{return {httpStatus:null,accepted:false,uncertain:true};}
+  }
   async getMessage(messageId:string){
     const url=this.url('/messages/'+segment(messageId));
     url.searchParams.set('$select',previewSelect+',body,replyTo');
@@ -131,7 +158,7 @@ function sliceText(value:string,offset=0){
   const end=Math.min(value.length,offset+12000);
   return {content:clean('conteúdo externo',value.slice(offset,end)),totalCharacters:value.length,nextOffset:end<value.length?end:null};
 }
-interface Account{ id:string;label:string;kind:string;unit_id:number;allowed_user_ids:number[];allowed_group_ids:number[];config:Record<string,unknown>;secret_enc:string|null;last_sync_at:Date|null;sending_enabled:boolean; }
+export interface Account{ id:string;label:string;kind:string;unit_id:number;allowed_user_ids:number[];allowed_group_ids:number[];config:Record<string,unknown>;secret_enc:string|null;last_sync_at:Date|null;sending_enabled:boolean; }
 export class GraphLiveService{
   constructor(private readonly d:Deps){}
   private async account(ctx:AuthContext,id:string){
@@ -141,6 +168,7 @@ export class GraphLiveService{
     return a;
   }
   private client(a:Account){return new GraphMailboxClient({tenant:String(a.config.tenant??''),clientId:String(a.config.graph_client_id??''),mailbox:String(a.config.username??''),clientSecret:this.d.cipher.decrypt(a.secret_enc!)});}
+  async open(ctx:AuthContext,id:string){const account=await this.account(ctx,id);return {account,client:this.client(account)};}
   async accounts(ctx:AuthContext){
     if(!ctx.allowedUnitIds.includes(ctx.activeUnitId))return [];
     const r=await this.d.db.query<{id:string;label:string;last_sync_at:Date|null;sending_enabled:boolean}>(
