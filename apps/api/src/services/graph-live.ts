@@ -208,7 +208,8 @@ export class GraphLiveService{
     const a=MailAttachmentInput.parse(raw),account=await this.account(ctx,a.accountId);
     const result=await this.client(account).file(a.messageId,a.attachmentId);
     await this.record(ctx,account,'email.graph_anexo_baixado',{bytes:result.bytes.length});
-    const name=path.basename((result.info.name??'anexo').replaceAll('\\','/')).replace(/[\x00-\x1f\x7f]/g,'_').slice(0,200)||'anexo';
+    const rawName=path.basename((result.info.name??'anexo').replaceAll('\\','/'));
+    const name=Array.from(rawName,c=>c.charCodeAt(0)<32||c.charCodeAt(0)===127?'_':c).join('').slice(0,200)||'anexo';
     return {name,bytes:result.bytes};
   }
   async attachmentText(ctx:AuthContext,raw:unknown){
