@@ -155,7 +155,7 @@ describe('preparação inicial persistente',()=>{
   });
   it('migração aditiva preserva registros e configuração existentes',async()=>{
     const db=await createPglite();
-    try{await migrateUp(db);await migrateDown(db,2);
+    try{await migrateUp(db);await migrateDown(db,3);
       await db.query("INSERT INTO ada.app_setting(key,value) VALUES('assistant_branding',$1)",[{name:'Nome preservado'}]);
       const saved=await db.query<{id:string}>("INSERT INTO ada.conversation(owner_user_id,unit_id,title) VALUES(1,1,'Histórico preservado') RETURNING id");
       expect(await migrateUp(db)).toEqual(['0007_personal_workspace','0008_study_offsets','0009_email_operations']);

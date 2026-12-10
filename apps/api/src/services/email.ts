@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { Deps } from '../core.ts';
 import { audit } from '../audit.ts';
 import { invalid, notFound } from '../errors.ts';
-import { graphMailPage } from './graph-mail.ts';
+import { graphMailPage, GraphDeltaExpiredError } from './graph-mail.ts';
 import { GraphLiveService } from './graph-live.ts';
 import { MailActions } from './mail-actions.ts';
 
@@ -72,7 +72,7 @@ function publicView(r: AccountRow) {
     sync: r.kind === 'email_graph' && r.config.graph_sync === true
       ? 'Microsoft Graph: sincronização incremental da caixa de entrada habilitada.'
       : 'Sincronização não habilitada para esta conta.',
-    sending: 'Envio externo desabilitado. Futuro: rascunho + confirmação explícita antes de transmitir.'
+    sending: r.sending_enabled ? 'Envio disponível mediante revisão e confirmação explícita.' : 'Envio externo desabilitado para esta conta.'
   };
 }
 
@@ -126,11 +126,17 @@ export class EmailService {
     if (account.kind !== 'email_graph' || account.config.graph_sync !== true || !account.secret_enc || !clientId || !clientSecret) {
       throw invalid('Conta Microsoft Graph ainda sem configuração de sincronização.');
     }
-    const page = await graphMailPage({
+    const input = {
       tenant: String(account.config.tenant ?? ''), clientId, clientSecret,
-      ...(appOnly ? { mailbox: String(account.config.username ?? '') } : { refreshToken: storedSecret }),
-      cursor: account.watermark ? this.d.cipher.decrypt(account.watermark) : undefined
-    });
+      ...(appOnly ? { mailbox: String(account.config.username ?? '') } : { refreshToken: storedSecret })
+    };
+    let reset=false;
+    let page;
+    try { page=await graphMailPage({...input,cursor:account.watermark?this.d.cipher.decrypt(account.watermark):undefined}); }
+    catch(err) {
+      if(!(err instanceof GraphDeltaExpiredError)||!account.watermark)throw err;
+      page=await graphMailPage(input);reset=true;
+    }
     return this.d.db.tx(async q => {
       const row = (await q.query<AccountRow>(
         'SELECT * FROM ada.integration_account WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [id]
@@ -141,7 +147,7 @@ export class EmailService {
       const key = this.cacheKey(id);
       const saved = (await q.query<{ value: { encrypted: string } }>('SELECT value FROM ada.app_setting WHERE key=$1', [key])).rows[0];
       type Entry = { id: string; subject: string; excerpt: string; receivedAt: string | null };
-      const existing: Entry[] = saved ? JSON.parse(this.d.cipher.decrypt(saved.value.encrypted)) : [];
+      const existing: Entry[] = saved && !reset ? JSON.parse(this.d.cipher.decrypt(saved.value.encrypted)) : [];
       const messages = new Map(existing.map(entry => [entry.id, entry]));
       for (const message of page.messages) {
         if (message['@removed']) { messages.delete(message.id); continue; }
@@ -164,7 +170,7 @@ export class EmailService {
         last_sync_at=now(),updated_at=now(),status='ativo' WHERE id=$1`, [id,
         this.d.cipher.encrypt(page.cursor), this.d.cipher.encrypt(appOnly ? storedSecret : (page.refreshToken ?? storedSecret))]);
       await audit(q, {actor:ctx.systemUserId,unit:account.unit_id,action:'email.graph_sincronizado',
-        targetType:'integration_account',targetId:id,outcome:'ok',details:{changed:page.messages.length}});
+        targetType:'integration_account',targetId:id,outcome:'ok',details:{changed:page.messages.length,reset}});
       return { synchronized: page.messages.length, stored: entries.length };
     });
   }
@@ -288,7 +294,7 @@ export class EmailService {
       await q.query(`UPDATE ada.integration_account SET deleted_at = now(), secret_enc = NULL, watermark = NULL, sending_enabled=false, status = 'desabilitado' WHERE id = $1`, [id]);
       await q.query('DELETE FROM ada.app_setting WHERE key=$1', [this.cacheKey(id)]);
       await q.query("UPDATE ada.email_action SET state='cancelled',updated_at=now() WHERE account_id=$1 AND state='pending'",[id]);
-      await q.query("UPDATE ada.email_watch SET state='paused',updated_at=now() WHERE account_id=$1 AND state='active'",[id]);
+      await q.query("UPDATE ada.email_watch SET state='paused',revision=revision+1,updated_at=now() WHERE account_id=$1 AND state='active'",[id]);
     });
     await audit(this.d.db, { actor: ctx.systemUserId, unit: ctx.activeUnitId, action: 'email.conta_removida', targetType: 'integration_account', targetId: id, outcome: 'ok' });
   }

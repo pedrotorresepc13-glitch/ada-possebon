@@ -15,6 +15,7 @@ const Page = z.object({
 });
 const Token = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1).optional() });
 export type GraphMessage = z.infer<typeof Message>;
+export class GraphDeltaExpiredError extends Error {}
 
 function deltaUrl(value: string, mailbox?: string): URL {
   const url = new URL(value);
@@ -54,6 +55,7 @@ export async function graphMailPage(input: {
     redirect: 'error', signal: AbortSignal.timeout(10000),
     headers: { Authorization: `Bearer ${token.access_token}`, Prefer: 'odata.maxpagesize=50, IdType="ImmutableId"' }
   });
+  if (response.status===410) throw new GraphDeltaExpiredError('Cursor de sincronização expirado (HTTP 410).');
   if (!response.ok) throw new Error(`Microsoft Graph recusou a leitura da caixa (HTTP ${response.status}).`);
   const page = Page.parse(await response.json());
   const next = page['@odata.nextLink'] ?? page['@odata.deltaLink'];

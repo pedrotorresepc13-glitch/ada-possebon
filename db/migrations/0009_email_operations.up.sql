@@ -34,6 +34,7 @@ CREATE TABLE ada.email_watch (
   cursor_enc text,
   last_attempt_at timestamptz,
   last_error text,
+  revision integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE(owner_user_id,unit_id,request_id)

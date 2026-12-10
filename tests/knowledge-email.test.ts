@@ -187,8 +187,35 @@ it('monitor de e-mail exige ativação e pertence à identidade e unidade da pro
   await expect(h.d.email.actions.controlWatch(other,p.id,true)).rejects.toThrow();
   expect(await h.d.email.actions.controlWatch(ctx,p.id,true)).toContain('ativado');
   expect((await h.d.email.actions.listWatches(ctx)).find(w=>w.id===p.id)?.state).toBe('active');
+  const wasProduction=h.d.config.isProduction;
+  const fetcher=vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+    .mockResolvedValueOnce(Response.json({value:[{id:'notice1',subject:'Contrato novo',bodyPreview:'documento',from:{emailAddress:{address:'fixture@example.com'}}}]}));
+  vi.stubGlobal('fetch',fetcher);
+  try{
+    const start=new Date(h.clock.t.getTime()-60000);
+    await h.d.db.query('UPDATE ada.email_watch SET start_at=$2,checked_until=$2 WHERE id=$1',[p.id,start]);
+    h.d.config.isProduction=true;
+    await h.d.email.actions.tickWatches();
+    expect(new URL(String(fetcher.mock.calls[1]?.[0])).searchParams.get('$filter')).toContain('receivedDateTime ge');
+    const notices=await h.d.db.query("SELECT id FROM ada.notification WHERE source_id='posso.email' AND recipient_user_id=9001 AND unit_id=1");
+    expect(notices.rows).toHaveLength(1);
+    expect((await h.d.email.actions.listWatches(ctx)).find(w=>w.id===p.id)?.health).toBe('ok');
+  }finally{h.d.config.isProduction=wasProduction;vi.unstubAllGlobals();}
   await h.d.email.actions.controlWatch(ctx,p.id,false);
   expect((await h.d.email.actions.listWatches(ctx)).find(w=>w.id===p.id)?.state).toBe('paused');
+});
+
+it('Graph usa endpoints de resposta e encaminhamento e não repete POST incerto',async()=>{
+  const fetcher=vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+    .mockResolvedValueOnce(new Response(null,{status:202}))
+    .mockResolvedValueOnce(new Response(null,{status:503}));
+  const client=new GraphMailboxClient({tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d',clientId:'b047f728-7449-4db8-8128-8e25ce6d7f7d',mailbox:'fixture@example.com',clientSecret:'fixture'},fetcher);
+  const common={messageId:'m1',cc:[],bcc:[],subject:'',body:'Resposta',files:[]};
+  expect((await client.submitApproved({...common,kind:'reply',to:[]})).accepted).toBe(true);
+  expect(String(fetcher.mock.calls[1]?.[0])).toContain('/messages/m1/reply');
+  expect((await client.submitApproved({...common,kind:'forward',to:['recipient@example.com']})).uncertain).toBe(true);
+  expect(String(fetcher.mock.calls[2]?.[0])).toContain('/messages/m1/forward');
+  expect(fetcher).toHaveBeenCalledTimes(3);
 });
 
 async function upload(sourceId: string, name: string, content: string | Buffer) {

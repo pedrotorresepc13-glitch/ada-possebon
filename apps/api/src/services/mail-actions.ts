@@ -24,7 +24,7 @@ type WatchInput=z.infer<typeof MailWatchInput>;
 type FileEvidence=z.infer<typeof attachmentRef>&{name:string;contentType:string;size:number;digest:string};
 type Proposal=DraftInput&{mailbox:string;previewTo:string[];previewSubject:string;fileEvidence:FileEvidence[];forwardedFiles:string[]};
 interface ActionRow{ id:string;account_id:string;owner_user_id:number;unit_id:number;conversation_id:string;payload_enc:string;state:string;expires_at:Date;http_status:number|null; }
-interface WatchRow{ id:string;account_id:string;owner_user_id:number;unit_id:number;conversation_id:string;rule_enc:string;state:string;start_at:Date|null;checked_until:Date|null;window_end:Date|null;cursor_enc:string|null;updated_at:Date; }
+interface WatchRow{ id:string;account_id:string;owner_user_id:number;unit_id:number;conversation_id:string;rule_enc:string;state:string;start_at:Date|null;checked_until:Date|null;window_end:Date|null;cursor_enc:string|null;revision:number;updated_at:Date; }
 const hash=(data:Buffer|string)=>createHash('sha256').update(data).digest('hex');
 const MAX_OUTBOUND=2500000;
 const sanitize=(text:string)=>redactSecrets(text).replace(/[\r\n]+/g,' ').slice(0,250);
@@ -107,6 +107,7 @@ export class MailActions{
       ...(p.cc.length?['Cc: '+p.cc.join(', ')]:[]),...(p.bcc.length?['Cco: '+p.bcc.join(', ')]:[]),
       'Assunto: '+p.previewSubject,
       ...(attachmentNames.length?['Anexos: '+attachmentNames.join(', ')]:[]),
+      ...(p.kind==='forward'?['O encaminhamento inclui a mensagem original e seus anexos.']:p.kind==='reply'?['A resposta será enviada na conversa original.']:[]),
       '',p.body,'',
       'Para autorizar este envio, digite exatamente: APROVAR ENVIO '+id,
       'Para cancelar: CANCELAR ENVIO '+id,
@@ -203,8 +204,8 @@ export class MailActions{
       if(rule.criterion){await this.d.aiSettings.reload();if(!this.d.ai.configured)throw invalid('O critério semântico exige o provedor de IA configurado.');}
     }
     await this.d.db.tx(async q=>{
-      if(active)await q.query("UPDATE ada.email_watch SET state='active',start_at=now(),checked_until=now(),window_end=NULL,cursor_enc=NULL,last_attempt_at=NULL,last_error=NULL,updated_at=now() WHERE id=$1 AND state<>'active'",[id]);
-      else await q.query("UPDATE ada.email_watch SET state='paused',updated_at=now() WHERE id=$1",[id]);
+      if(active)await q.query("UPDATE ada.email_watch SET state='active',start_at=now(),checked_until=now(),window_end=NULL,cursor_enc=NULL,last_attempt_at=NULL,last_error=NULL,revision=revision+1,updated_at=now() WHERE id=$1 AND state<>'active'",[id]);
+      else await q.query("UPDATE ada.email_watch SET state='paused',revision=revision+1,updated_at=now() WHERE id=$1",[id]);
       await audit(q,{actor:ctx.systemUserId,unit:ctx.activeUnitId,action:'email.monitor_configurado',targetType:'email_watch',targetId:id,outcome:'ok',details:{active}});
     });
     return active?'Acompanhamento ativado. O worker verificará novos e-mails e emitirá notificações internas quando houver correspondência.':'Acompanhamento pausado.';
@@ -227,8 +228,8 @@ export class MailActions{
       try{await this.poll(w);}
       catch(error){
         const expired=error instanceof Error&&error.message.includes('HTTP 410');
-        await this.d.db.query("UPDATE ada.email_watch SET last_attempt_at=now(),last_error=$2,cursor_enc=CASE WHEN $3 THEN NULL ELSE cursor_enc END,window_end=CASE WHEN $3 THEN NULL ELSE window_end END WHERE id=$1 AND updated_at=$4 AND state='active'",
-          [w.id,expired?'Cursor expirado; retomada do último ponto confirmado.':'Verificação incompleta; próxima tentativa preserva o checkpoint.',expired,w.updated_at]);
+        await this.d.db.query("UPDATE ada.email_watch SET last_attempt_at=now(),last_error=$2,cursor_enc=CASE WHEN $3 THEN NULL ELSE cursor_enc END,window_end=CASE WHEN $3 THEN NULL ELSE window_end END,revision=revision+1 WHERE id=$1 AND revision=$4 AND state='active'",
+          [w.id,expired?'Cursor expirado; retomada do último ponto confirmado.':'Verificação incompleta; próxima tentativa preserva o checkpoint.',expired,w.revision]);
         this.d.log.warn({watchId:w.id},'falha no acompanhamento de e-mail');
       }
     }
@@ -264,8 +265,8 @@ export class MailActions{
       const ids=new Set(chosen.ids);matches=matches.filter(m=>ids.has(m.id));
     }
     await this.d.db.tx(async q=>{
-      const claim=await q.query("UPDATE ada.email_watch SET checked_until=$2,window_end=$3,cursor_enc=$4,last_attempt_at=now(),last_error=NULL,updated_at=now() WHERE id=$1 AND updated_at=$5 AND state='active' RETURNING id",
-        [w.id,result.next?w.checked_until:end,result.next?end:null,result.next?this.d.cipher.encrypt(result.next):null,w.updated_at]);
+      const claim=await q.query("UPDATE ada.email_watch SET checked_until=$2,window_end=$3,cursor_enc=$4,last_attempt_at=now(),last_error=NULL,revision=revision+1,updated_at=now() WHERE id=$1 AND revision=$5 AND state='active' RETURNING id",
+        [w.id,result.next?w.checked_until:end,result.next?end:null,result.next?this.d.cipher.encrypt(result.next):null,w.revision]);
       if(!claim.rowCount)return;
       for(const m of matches){
         const dedupe=hash(JSON.stringify([w.id,m.id]));

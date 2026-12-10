@@ -568,6 +568,11 @@ export async function buildApp(d: Deps): Promise<FastifyInstance> {
   route('POST', '/admin/email/accounts/:id/sync', 'admin', (req, _r, ctx) => d.email.syncGraph(ctx, params(req).id!));
   route('GET', '/email/accounts', 'user', (_req, _r, ctx) => d.email.readableGraphAccounts(ctx));
   route('GET', '/email/accounts/:id/messages', 'user', (req, _r, ctx) => d.email.readGraph(ctx, params(req).id!));
+  route('GET','/email/accounts/:id/attachment/download','user',async(req,reply,ctx)=>{
+    const file=await d.email.live.download(ctx,{accountId:params(req).id!,messageId:query(req).messageId,attachmentId:query(req).attachmentId});
+    const filename=encodeURIComponent(file.name).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());
+    return reply.header('Cache-Control','no-store').header('Content-Disposition',"attachment; filename=anexo; filename*=UTF-8''"+filename).type('application/octet-stream').send(file.bytes);
+  });
   route('DELETE', '/admin/email/accounts/:id', 'admin', (req, _r, ctx) => d.email.remove(ctx, params(req).id!));
   route('GET', '/admin/ai', 'admin', () => d.aiSettings.read());
   route('GET', '/branding', 'none', (_req, reply) => {
