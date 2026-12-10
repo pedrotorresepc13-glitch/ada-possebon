@@ -20,7 +20,6 @@ export const MailWatchInput=z.object({
   criterion:z.string().trim().min(1).max(500).optional()
 }).strict();
 type DraftInput=z.infer<typeof MailDraftInput>;
-type WatchInput=z.infer<typeof MailWatchInput>;
 type FileEvidence=z.infer<typeof attachmentRef>&{name:string;contentType:string;size:number;digest:string};
 type Proposal=DraftInput&{mailbox:string;previewTo:string[];previewSubject:string;fileEvidence:FileEvidence[];forwardedFiles:string[]};
 interface ActionRow{ id:string;account_id:string;owner_user_id:number;unit_id:number;conversation_id:string;payload_enc:string;state:string;expires_at:Date;http_status:number|null; }
