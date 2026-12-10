@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setup, type Client, type Harness } from './helpers.ts';
 import { graphMailPage } from '../apps/api/src/services/graph-mail.ts';
+import { GraphMailboxClient } from '../apps/api/src/services/graph-live.ts';
 
 let h: Harness;
 let admin: Client;
@@ -101,6 +102,50 @@ it('Graph rejects cursor for other mailbox, origin or endpoint before requesting
   ]) {
     await expect(graphMailPage({...input,cursor},fetcher)).rejects.toThrow('Cursor Microsoft Graph inválido.');
   }
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('consulta Graph ao vivo usa caixa inteira, protege continuidade e lê anexos com ACL', async () => {
+  const mailbox='fixture@example.com';
+  const clientId='b047f728-7449-4db8-8128-8e25ce6d7f7d';
+  const created=await admin.post('/admin/email/accounts',{kind:'email_graph',label:'Graph vivo',unit_id:1,allowed_user_ids:[9002],config:{graph_sync:true,graph_auth:'app_only',username:mailbox,tenant:clientId,graph_client_id:clientId},secret:'fixture-app'});
+  expect(created.status).toBe(201);
+  const accountId=created.json.id;
+  const ctx=await h.d.sessions.resolveContext(9002,1,'read');
+  const other=await h.d.sessions.resolveContext(9004,1,'read');
+  const fetcher=vi.fn<typeof fetch>();
+  vi.stubGlobal('fetch',fetcher);
+  try {
+    await expect(h.d.email.live.list(other,{accountId})).rejects.toThrow();
+    expect(fetcher).not.toHaveBeenCalled();
+    fetcher.mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+      .mockResolvedValueOnce(Response.json({value:[{id:'m1',subject:'Contrato',bodyPreview:'prévia'}],'@odata.nextLink':'https://graph.microsoft.com/v1.0/users/fixture@example.com/messages?$skip=1'}));
+    const first=await h.d.email.live.list(ctx,{accountId,query:'contrato'});
+    expect(new URL(String(fetcher.mock.calls[1]?.[0])).searchParams.get('$search')).toBe('"contrato"');
+    expect(first.messages[0]?.subject).toContain('Contrato');
+    expect(first.hasMore).toBe(true);
+    fetcher.mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+      .mockResolvedValueOnce(Response.json({value:[{id:'m2',subject:'Outro contrato'}]}));
+    const second=await h.d.email.live.list(ctx,{accountId,continuation:first.continuation!});
+    expect(second.messages[0]?.id).toBe('m2');
+    expect(second.hasMore).toBe(false);
+    fetcher.mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+      .mockResolvedValueOnce(Response.json({id:'m1',subject:'Contrato',body:{contentType:'text',content:'Texto completo'}}));
+    expect((await h.d.email.live.read(ctx,{accountId,messageId:'m1'})).body.content).toContain('Texto completo');
+    fetcher.mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+      .mockResolvedValueOnce(Response.json({value:[{id:'a1',name:'teste.txt',size:4,'@odata.type':'#microsoft.graph.fileAttachment'}]}));
+    expect((await h.d.email.live.attachments(ctx,{accountId,messageId:'m1'})).attachments[0]?.id).toBe('a1');
+    fetcher.mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+      .mockResolvedValueOnce(Response.json({id:'a1',name:'teste.txt',size:4,'@odata.type':'#microsoft.graph.fileAttachment'}))
+      .mockResolvedValueOnce(new Response('texto'));
+    expect((await h.d.email.live.attachmentText(ctx,{accountId,messageId:'m1',attachmentId:'a1'})).body.content).toContain('texto');
+  } finally {vi.unstubAllGlobals();}
+});
+
+it('consulta direta Graph recusa nextLink de outra caixa sem fazer chamada subsequente',async()=>{
+  const fetcher=vi.fn<typeof fetch>();
+  const client=new GraphMailboxClient({tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d',clientId:'b047f728-7449-4db8-8128-8e25ce6d7f7d',mailbox:'fixture@example.com',clientSecret:'fixture'},fetcher);
+  await expect(client.list({next:'https://graph.microsoft.com/v1.0/users/other@example.com/messages?$skip=1'})).rejects.toThrow(/Continuação/);
   expect(fetcher).not.toHaveBeenCalled();
 });
 

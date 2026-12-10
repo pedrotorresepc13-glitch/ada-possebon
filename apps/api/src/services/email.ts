@@ -6,6 +6,7 @@ import type { Deps } from '../core.ts';
 import { audit } from '../audit.ts';
 import { invalid, notFound } from '../errors.ts';
 import { graphMailPage } from './graph-mail.ts';
+import { GraphLiveService } from './graph-live.ts';
 
 export const EmailAccountInput = z
   .object({
@@ -107,7 +108,8 @@ export function imapLoginTest(host: string, port: number, username: string, pass
 
 export class EmailService {
   private nextGraphPoll = 0;
-  constructor(private readonly d: Deps) {}
+  readonly live: GraphLiveService;
+  constructor(private readonly d: Deps) { this.live = new GraphLiveService(d); }
 
   private cacheKey(id: string) { return 'mail:graph:' + id; }
 
@@ -253,7 +255,10 @@ export class EmailService {
     const a = await this.row(id);
     let ok = false;
     let message: string;
-    if (a.kind !== 'email_imap') {
+    if (a.kind === 'email_graph' && a.config.graph_auth === 'app_only') {
+      try { await this.live.test(ctx,id); ok=true; message='Microsoft Graph: acesso real à caixa autorizado.'; }
+      catch (err) { message=(err as Error).message; }
+    } else if (a.kind !== 'email_imap') {
       message = 'OAuth (Gmail/Microsoft Graph) requer registro de aplicativo e consentimento do provedor; ainda não configurado.';
     } else if (!a.secret_enc || !a.config.host || !a.config.username) {
       message = 'Conta não configurada: informe servidor, usuário e senha de aplicativo.';
@@ -266,7 +271,7 @@ export class EmailService {
       }
     }
     await this.d.db.query(
-      `UPDATE ada.integration_account SET last_test_at = now(), last_test_result = $2, status = CASE WHEN $3 THEN 'configurado_nao_validado' WHEN status = 'nao_configurado' THEN status ELSE 'erro' END, updated_at = now() WHERE id = $1`,
+      `UPDATE ada.integration_account SET last_test_at = now(), last_test_result = $2, status = CASE WHEN $3 AND kind='email_graph' THEN 'ativo' WHEN $3 THEN 'configurado_nao_validado' WHEN status = 'nao_configurado' THEN status ELSE 'erro' END, updated_at = now() WHERE id = $1`,
       [id, message, ok]
     );
     await audit(this.d.db, { actor: ctx.systemUserId, unit: ctx.activeUnitId, action: 'email.teste_conexao', targetType: 'integration_account', targetId: id, outcome: ok ? 'ok' : 'erro' });
