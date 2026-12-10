@@ -22,7 +22,9 @@ export const EmailAccountInput = z
         folders: z.array(z.string().max(120)).max(20).default(['INBOX']),
         attachments: z.enum(['nao_indexar', 'somente_texto']).default('nao_indexar'),
         tenant: z.string().max(120).optional(),
-        graph_sync: z.boolean().optional()
+        graph_sync: z.boolean().optional(),
+        graph_auth: z.enum(['delegated', 'app_only']).optional(),
+        graph_client_id: z.uuid().optional()
       })
       .strict(),
     /** Senha de app ou token OAuth. Gravado cifrado; nunca retornado. */
@@ -113,14 +115,16 @@ export class EmailService {
     assertAdmin(ctx);
     const account = await this.row(id);
     if (!ctx.allowedUnitIds.includes(account.unit_id)) throw notFound('Conta');
-    const clientId = process.env.POSSO_GRAPH_CLIENT_ID;
-    const clientSecret = process.env.POSSO_GRAPH_CLIENT_SECRET;
+    const appOnly = account.config.graph_auth === 'app_only';
+    const storedSecret = account.secret_enc ? this.d.cipher.decrypt(account.secret_enc) : '';
+    const clientId = appOnly ? String(account.config.graph_client_id ?? '') : process.env.POSSO_GRAPH_CLIENT_ID;
+    const clientSecret = appOnly ? storedSecret : process.env.POSSO_GRAPH_CLIENT_SECRET;
     if (account.kind !== 'email_graph' || account.config.graph_sync !== true || !account.secret_enc || !clientId || !clientSecret) {
       throw invalid('Conta Microsoft Graph ainda sem configuração de sincronização.');
     }
     const page = await graphMailPage({
       tenant: String(account.config.tenant ?? ''), clientId, clientSecret,
-      refreshToken: this.d.cipher.decrypt(account.secret_enc),
+      ...(appOnly ? { mailbox: String(account.config.username ?? '') } : { refreshToken: storedSecret }),
       cursor: account.watermark ? this.d.cipher.decrypt(account.watermark) : undefined
     });
     return this.d.db.tx(async q => {
@@ -154,7 +158,7 @@ export class EmailService {
       );
       await q.query(`UPDATE ada.integration_account SET watermark=$2, secret_enc=$3,
         last_sync_at=now(),updated_at=now(),status='ativo' WHERE id=$1`, [id,
-        this.d.cipher.encrypt(page.cursor), this.d.cipher.encrypt(page.refreshToken)]);
+        this.d.cipher.encrypt(page.cursor), this.d.cipher.encrypt(appOnly ? storedSecret : (page.refreshToken ?? storedSecret))]);
       await audit(q, {actor:ctx.systemUserId,unit:account.unit_id,action:'email.graph_sincronizado',
         targetType:'integration_account',targetId:id,outcome:'ok',details:{changed:page.messages.length}});
       return { synchronized: page.messages.length, stored: entries.length };
@@ -162,14 +166,14 @@ export class EmailService {
   }
 
   async tickGraph() {
-    if (!this.d.config.isProduction || !process.env.POSSO_GRAPH_CLIENT_ID || !process.env.POSSO_GRAPH_CLIENT_SECRET ||
-        Date.now() < this.nextGraphPoll) return;
+    if (!this.d.config.isProduction || Date.now() < this.nextGraphPoll) return;
     this.nextGraphPoll = Date.now() + 5 * 60_000;
     const result = await this.d.db.query<{ id: string; unit_id: number; created_by: number }>(
       `SELECT id,unit_id,created_by FROM ada.integration_account
        WHERE deleted_at IS NULL AND kind='email_graph' AND config->>'graph_sync'='true' AND secret_enc IS NOT NULL
+         AND (config->>'graph_auth'='app_only' OR $1::boolean)
          AND updated_at < now()-interval '5 minutes'
-       ORDER BY updated_at,id LIMIT 4`
+       ORDER BY updated_at,id LIMIT 4`, [Boolean(process.env.POSSO_GRAPH_CLIENT_ID && process.env.POSSO_GRAPH_CLIENT_SECRET)]
     );
     for (const account of result.rows) {
       try {
@@ -220,9 +224,14 @@ export class EmailService {
     const p = EmailAccountInput.safeParse(input);
     if (!p.success) throw invalid('Conta inválida.', p.error.issues);
     if (!ctx.allowedUnitIds.includes(p.data.unit_id)) throw invalid('Unidade fora do seu escopo.');
+    if (p.data.config.graph_auth === 'app_only' && (p.data.kind !== 'email_graph' ||
+        p.data.config.graph_sync !== true || !p.data.config.graph_client_id ||
+        !z.email().safeParse(p.data.config.username).success || !p.data.secret)) {
+      throw invalid('A conta Graph application-only exige caixa, client ID, tenant e segredo do aplicativo.');
+    }
     if (p.data.config.graph_sync && (p.data.kind !== 'email_graph' ||
         !z.uuid().safeParse(p.data.config.tenant).success || !p.data.secret)) {
-      throw invalid('A sincronização Graph exige tenant Microsoft e token de renovação.');
+      throw invalid('A sincronização Graph exige tenant Microsoft e credencial válida.');
     }
     if (p.data.kind === 'email_imap' && p.data.config.host) assertSafeUrl(`https://${p.data.config.host}/`);
     const configured = p.data.kind === 'email_imap' ? Boolean(p.data.config.host && p.data.config.username && p.data.secret)
