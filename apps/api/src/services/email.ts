@@ -26,7 +26,9 @@ export const EmailAccountInput = z
         tenant: z.string().max(120).optional(),
         graph_sync: z.boolean().optional(),
         graph_auth: z.enum(['delegated', 'app_only']).optional(),
-        graph_client_id: z.uuid().optional()
+        graph_client_id: z.uuid().optional(),
+        graph_send_user_ids: z.array(z.number().int().positive()).max(500).optional(),
+        graph_send_group_ids: z.array(z.number().int().positive()).max(100).optional()
       })
       .strict(),
     /** Senha de app ou token OAuth. Gravado cifrado; nunca retornado. */
@@ -251,7 +253,7 @@ export class EmailService {
       `INSERT INTO ada.integration_account (kind, label, unit_id, allowed_user_ids, allowed_group_ids, config, secret_enc, status, created_by)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
       [
-        p.data.kind, p.data.label, p.data.unit_id, p.data.allowed_user_ids, p.data.allowed_group_ids, p.data.config,
+        p.data.kind, p.data.label, p.data.unit_id, p.data.allowed_user_ids, p.data.allowed_group_ids, p.data.config.graph_auth==='app_only' ? {...p.data.config,graph_send_user_ids:p.data.config.graph_send_user_ids??[ctx.systemUserId],graph_send_group_ids:p.data.config.graph_send_group_ids??[]} : p.data.config,
         p.data.secret ? this.d.cipher.encrypt(p.data.secret) : null, configured ? 'configurado_nao_validado' : 'nao_configurado', ctx.systemUserId
       ]
     );
@@ -299,7 +301,41 @@ export class EmailService {
     await audit(this.d.db, { actor: ctx.systemUserId, unit: ctx.activeUnitId, action: 'email.conta_removida', targetType: 'integration_account', targetId: id, outcome: 'ok' });
   }
 
-  /** ACL de leitura futura: conta configurada por admin não dá acesso irrestrito a qualquer usuário. */
+  /** Freeze a legacy account's existing send ACL before granting additional read access.
+   * Only an authorized administrator can grant a named, active unit member access.
+   */
+  async grantReadOnly(ctx:AuthContext,id:string,userId:number){
+    assertAdmin(ctx);
+    if(!z.number().int().positive().safeParse(userId).success)throw invalid('Usuário inválido.');
+    const target=await this.d.sessions.resolveContext(userId,ctx.activeUnitId,'email-read-acl',{force:true});
+    if(target.activeUnitId!==ctx.activeUnitId||target.identitySource!==ctx.identitySource)throw invalid('Usuário fora da unidade.');
+    return this.d.db.tx(async q=>{
+      const a=(await q.query<AccountRow>('SELECT * FROM ada.integration_account WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[z.uuid().parse(id)])).rows[0];
+      if(!a||a.kind!=='email_graph'||a.config.graph_auth!=='app_only'||a.config.graph_sync!==true||!this.canUserRead(ctx,a))throw notFound('Conta');
+      const config={...a.config,
+        graph_send_user_ids:a.config.graph_send_user_ids??a.allowed_user_ids,
+        graph_send_group_ids:a.config.graph_send_group_ids??a.allowed_group_ids};
+      const readers=[...new Set([...a.allowed_user_ids,userId])];
+      const updated={...a,allowed_user_ids:readers,config};
+      if(this.canUserSend(target,{...updated,sending_enabled:true}))throw invalid('Usuário já possui autorização de envio; revise essa autorização separadamente.');
+      if(!this.canUserRead(target,updated))throw invalid('Não foi possível confirmar a autorização de leitura.');
+      if(readers.length>500)throw invalid('Limite de usuários da conta atingido.');
+      await q.query('UPDATE ada.integration_account SET allowed_user_ids=$2,config=$3,updated_at=now() WHERE id=$1',[a.id,readers,config]);
+      await audit(q,{actor:ctx.systemUserId,unit:ctx.activeUnitId,action:'email.leitura_autorizada',targetType:'integration_account',targetId:a.id,outcome:'ok',details:{recipientUserId:userId,readOnly:true}});
+      return {id:a.id,userId,read:true,send:false};
+    });
+  }
+
+  canUserSend(ctx:AuthContext,a:{unit_id:number;allowed_user_ids:number[];allowed_group_ids:number[];config:Record<string,unknown>;sending_enabled:boolean}):boolean{
+    if(!a.sending_enabled||!this.canUserRead(ctx,a))return false;
+    // Legacy accounts keep their existing ACL until an administrator explicitly
+    // separates read and send; new accounts receive an explicit send ACL.
+    const users=z.array(z.number().int().positive()).safeParse(a.config.graph_send_user_ids??a.allowed_user_ids);
+    const groups=z.array(z.number().int().positive()).safeParse(a.config.graph_send_group_ids??a.allowed_group_ids);
+    return users.success&&groups.success&&(users.data.includes(ctx.systemUserId)||ctx.groups.some(g=>groups.data.includes(g.id)));
+  }
+
+  /** ACL de leitura: conta configurada por admin não dá acesso irrestrito a qualquer usuário. */
   canUserRead(ctx: AuthContext, a: { unit_id: number; allowed_user_ids: number[]; allowed_group_ids: number[] }): boolean {
     if (a.unit_id !== ctx.activeUnitId || !ctx.allowedUnitIds.includes(ctx.activeUnitId)) return false;
     return a.allowed_user_ids.includes(ctx.systemUserId) || ctx.groups.some((g) => a.allowed_group_ids.includes(g.id));

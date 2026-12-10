@@ -162,6 +162,11 @@ it('envio externo exige conta habilitada e confirmação humana, sem reenvio',as
   try{
     await expect(h.d.email.actions.propose(ctx,conv.id,randomUUID(),input)).rejects.toThrow(/habilitado/);
     await h.d.email.actions.setSending(ctx,accountId,true);
+    expect(await h.d.email.grantReadOnly(ctx,accountId,9002)).toMatchObject({read:true,send:false});
+    expect((await h.d.email.live.accounts(other)).find(a=>a.id===accountId)?.sendingEnabled).toBe(false);
+    expect((await h.d.email.live.accounts(ctx)).find(a=>a.id===accountId)?.sendingEnabled).toBe(true);
+    await expect(h.d.email.actions.propose(other,conv.id,randomUUID(),input)).rejects.toThrow(/somente de leitura/);
+    expect(fetcher).not.toHaveBeenCalled();
     const proposal=await h.d.email.actions.propose(ctx,conv.id,randomUUID(),input);
     expect(fetcher).not.toHaveBeenCalled();
     expect(await h.d.email.actions.preview(ctx,conv.id,proposal.id)).toContain('APROVAR ENVIO '+proposal.id);

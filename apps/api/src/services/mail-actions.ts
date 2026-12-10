@@ -48,6 +48,7 @@ export class MailActions{
     if(input.kind==='forward'&&(!input.messageId||!input.to.length||input.cc.length||input.bcc.length||input.attachments.length))throw invalid('Encaminhamento exige mensagem original e destinatário; preserva anexos originais.');
     const {account,client}=await this.d.email.live.open(ctx,input.accountId);
     if(!account.sending_enabled)throw invalid('Envio desta caixa ainda não foi habilitado pela administração.');
+    if(!this.d.email.canUserSend(ctx,account))throw invalid('Você possui acesso somente de leitura a esta caixa.');
     const prior=await this.d.db.query<ActionRow>('SELECT * FROM ada.email_action WHERE owner_user_id=$1 AND unit_id=$2 AND request_id=$3',[ctx.systemUserId,ctx.activeUnitId,requestId]);
     if(prior.rows[0])return {id:prior.rows[0].id,approvalRequired:true,alreadyPrepared:true};
     let previewTo=input.to,previewSubject=input.subject??'';
@@ -124,7 +125,7 @@ export class MailActions{
     if(r.state==='submitting'||r.state==='uncertain')return 'O resultado do envio precisa ser verificado nos itens enviados. Nenhuma tentativa automática será feita.';
     if(r.state!=='pending')return 'O rascunho não está mais pendente. Nenhuma mensagem enviada agora.';
     const {account,client}=await this.d.email.live.open(ctx,r.account_id);
-    if(!account.sending_enabled)throw invalid('Envio desta conta desabilitado.');
+    if(!this.d.email.canUserSend(ctx,account))throw invalid('Envio não autorizado para seu usuário nesta caixa.');
     const p=JSON.parse(this.d.cipher.decrypt(r.payload_enc)) as Proposal;
     if(p.mailbox.toLowerCase()!==String(account.config.username).toLowerCase())throw invalid('A caixa mudou desde a preparação do rascunho.');
     const claimed=await this.d.db.query("UPDATE ada.email_action SET state='submitting',updated_at=now() WHERE id=$1 AND state='pending' AND expires_at>now() RETURNING id",[r.id]);
@@ -151,7 +152,7 @@ export class MailActions{
       // Recheck fresh authorization immediately before the external side effect.
       const fresh=await this.d.sessions.resolveContext(ctx.systemUserId,ctx.activeUnitId,ctx.sessionId,{force:true});
       const current=await this.d.email.live.open(fresh,r.account_id);
-      if(!current.account.sending_enabled||String(current.account.config.username).toLowerCase()!==p.mailbox.toLowerCase())throw invalid('Autorização da caixa mudou.');
+      if(!this.d.email.canUserSend(fresh,current.account)||String(current.account.config.username).toLowerCase()!==p.mailbox.toLowerCase())throw invalid('Autorização da caixa mudou.');
       result=await current.client.submitApproved({kind:p.kind,messageId:p.messageId,to:p.to,cc:p.cc,bcc:p.bcc,subject:p.subject??'',body:p.body,files});
     }catch{
       // Exceptions prior to the POST are safe failures. submitApproved handles
