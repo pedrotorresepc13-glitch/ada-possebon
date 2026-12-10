@@ -171,9 +171,9 @@ export class GraphLiveService{
   async open(ctx:AuthContext,id:string){const account=await this.account(ctx,id);return {account,client:this.client(account)};}
   async accounts(ctx:AuthContext){
     if(!ctx.allowedUnitIds.includes(ctx.activeUnitId))return [];
-    const r=await this.d.db.query<Pick<Account,'id'|'label'|'last_sync_at'|'sending_enabled'|'unit_id'|'allowed_user_ids'|'allowed_group_ids'|'config'>>(
-      "SELECT id,label,last_sync_at,sending_enabled,unit_id,allowed_user_ids,allowed_group_ids,config FROM ada.integration_account WHERE deleted_at IS NULL AND kind='email_graph' AND config->>'graph_auth'='app_only' AND config->>'graph_sync'='true' AND unit_id=$1 AND secret_enc IS NOT NULL AND ($2=ANY(allowed_user_ids) OR allowed_group_ids && $3::int[]) ORDER BY label,id LIMIT 100",
-      [ctx.activeUnitId,ctx.systemUserId,ctx.groups.map(g=>g.id)]);
+    const r=await this.d.db.query<Pick<Account,'id'|'label'|'kind'|'last_sync_at'|'sending_enabled'|'unit_id'|'allowed_user_ids'|'allowed_group_ids'|'config'>>(
+      "SELECT id,label,kind,last_sync_at,sending_enabled,unit_id,allowed_user_ids,allowed_group_ids,config FROM ada.integration_account WHERE deleted_at IS NULL AND kind='email_graph' AND config->>'graph_auth'='app_only' AND config->>'graph_sync'='true' AND unit_id=$1 AND secret_enc IS NOT NULL AND ($2=ANY(allowed_user_ids) OR allowed_group_ids && $3::int[] OR ($4::boolean AND config->'graph_read_unit_users'='true'::jsonb)) ORDER BY label,id LIMIT 100",
+      [ctx.activeUnitId,ctx.systemUserId,ctx.groups.map(g=>g.id),this.d.email.unitReadEligible(ctx)]);
     return r.rows.map(a=>({id:a.id,label:clean('conta',a.label),lastSyncAt:a.last_sync_at,sendingEnabled:this.d.email.canUserSend(ctx,a)}));
   }
   async list(ctx:AuthContext,raw:unknown){

@@ -214,8 +214,9 @@ export class EmailService {
     const result = await this.d.db.query<{ id: string; label: string; last_sync_at: Date | null }>(
       `SELECT id,label,last_sync_at FROM ada.integration_account
        WHERE deleted_at IS NULL AND kind='email_graph' AND config->>'graph_sync'='true'
-         AND unit_id=$1 AND ($2=ANY(allowed_user_ids) OR allowed_group_ids && $3::int[])
-       ORDER BY label,id LIMIT 100`, [ctx.activeUnitId, ctx.systemUserId, ctx.groups.map(group => group.id)]
+         AND unit_id=$1 AND ($2=ANY(allowed_user_ids) OR allowed_group_ids && $3::int[]
+           OR ($4::boolean AND config->>'graph_auth'='app_only' AND config->'graph_read_unit_users'='true'::jsonb))
+       ORDER BY label,id LIMIT 100`, [ctx.activeUnitId, ctx.systemUserId, ctx.groups.map(group => group.id), this.unitReadEligible(ctx)]
     );
     return result.rows;
   }
@@ -313,8 +314,8 @@ export class EmailService {
       const a=(await q.query<AccountRow>('SELECT * FROM ada.integration_account WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[z.uuid().parse(id)])).rows[0];
       if(!a||a.kind!=='email_graph'||a.config.graph_auth!=='app_only'||a.config.graph_sync!==true||!this.canUserRead(ctx,a))throw notFound('Conta');
       const config={...a.config,
-        graph_send_user_ids:a.config.graph_send_user_ids??a.allowed_user_ids,
-        graph_send_group_ids:a.config.graph_send_group_ids??a.allowed_group_ids};
+        graph_send_user_ids:a.config.graph_send_user_ids??(a.config.graph_read_unit_users===true?[]:a.allowed_user_ids),
+        graph_send_group_ids:a.config.graph_send_group_ids??(a.config.graph_read_unit_users===true?[]:a.allowed_group_ids)};
       const readers=[...new Set([...a.allowed_user_ids,userId])];
       const updated={...a,allowed_user_ids:readers,config};
       if(this.canUserSend(target,{...updated,sending_enabled:true}))throw invalid('Usuário já possui autorização de envio; revise essa autorização separadamente.');
@@ -326,18 +327,43 @@ export class EmailService {
     });
   }
 
-  canUserSend(ctx:AuthContext,a:{unit_id:number;allowed_user_ids:number[];allowed_group_ids:number[];config:Record<string,unknown>;sending_enabled:boolean}):boolean{
+  /** Shared read policy is deliberately limited to genuine POSSEBON identities
+   * already authorized for the assistant, in the account's active unit. */
+  unitReadEligible(ctx:AuthContext):boolean{
+    const {access,admin}=this.d.config.programs;
+    return ctx.identitySource==='possebon' && ctx.allowedUnitIds.includes(ctx.activeUnitId)
+      && (!access || Boolean(ctx.programs[access] || ctx.programs[admin]));
+  }
+
+  async setUnitRead(ctx:AuthContext,id:string,enabled:boolean){
+    assertAdmin(ctx);
+    if(!this.unitReadEligible(ctx))throw invalid('Identidade POSSEBON não autorizada.');
+    return this.d.db.tx(async q=>{
+      const a=(await q.query<AccountRow>('SELECT * FROM ada.integration_account WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[z.uuid().parse(id)])).rows[0];
+      if(!a||a.kind!=='email_graph'||a.config.graph_auth!=='app_only'||a.config.graph_sync!==true||!a.secret_enc||!this.canUserRead(ctx,a))throw notFound('Conta');
+      // Preserve explicitly authorized senders; never derive send permission from the shared read flag.
+      const users=z.array(z.number().int().positive()).parse(a.config.graph_send_user_ids??(a.config.graph_read_unit_users===true?[]:a.allowed_user_ids));
+      const groups=z.array(z.number().int().positive()).parse(a.config.graph_send_group_ids??(a.config.graph_read_unit_users===true?[]:a.allowed_group_ids));
+      const config={...a.config,graph_send_user_ids:users,graph_send_group_ids:groups,graph_read_unit_users:enabled};
+      await q.query('UPDATE ada.integration_account SET config=$2,updated_at=now() WHERE id=$1',[a.id,config]);
+      await audit(q,{actor:ctx.systemUserId,unit:ctx.activeUnitId,action:'email.leitura_unidade_configurada',targetType:'integration_account',targetId:a.id,outcome:'ok',details:{enabled,readOnly:true}});
+      return {id:a.id,unitId:a.unit_id,sharedRead:enabled};
+    });
+  }
+
+  canUserSend(ctx:AuthContext,a:{unit_id:number;allowed_user_ids:number[];allowed_group_ids:number[];kind?:string;config:Record<string,unknown>;sending_enabled:boolean}):boolean{
     if(!a.sending_enabled||!this.canUserRead(ctx,a))return false;
     // Legacy accounts keep their existing ACL until an administrator explicitly
     // separates read and send; new accounts receive an explicit send ACL.
-    const users=z.array(z.number().int().positive()).safeParse(a.config.graph_send_user_ids??a.allowed_user_ids);
-    const groups=z.array(z.number().int().positive()).safeParse(a.config.graph_send_group_ids??a.allowed_group_ids);
+    const users=z.array(z.number().int().positive()).safeParse(a.config.graph_send_user_ids??(a.config.graph_read_unit_users===true?[]:a.allowed_user_ids));
+    const groups=z.array(z.number().int().positive()).safeParse(a.config.graph_send_group_ids??(a.config.graph_read_unit_users===true?[]:a.allowed_group_ids));
     return users.success&&groups.success&&(users.data.includes(ctx.systemUserId)||ctx.groups.some(g=>groups.data.includes(g.id)));
   }
 
   /** ACL de leitura: conta configurada por admin não dá acesso irrestrito a qualquer usuário. */
-  canUserRead(ctx: AuthContext, a: { unit_id: number; allowed_user_ids: number[]; allowed_group_ids: number[] }): boolean {
+  canUserRead(ctx: AuthContext, a: { unit_id: number; allowed_user_ids: number[]; allowed_group_ids: number[]; kind?:string; config?:Record<string,unknown> }): boolean {
     if (a.unit_id !== ctx.activeUnitId || !ctx.allowedUnitIds.includes(ctx.activeUnitId)) return false;
+    if(a.kind==='email_graph' && a.config?.graph_auth==='app_only' && a.config.graph_sync===true && a.config.graph_read_unit_users===true && this.unitReadEligible(ctx))return true;
     return a.allowed_user_ids.includes(ctx.systemUserId) || ctx.groups.some((g) => a.allowed_group_ids.includes(g.id));
   }
 }

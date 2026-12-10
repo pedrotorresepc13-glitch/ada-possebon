@@ -223,6 +223,37 @@ it('Graph usa endpoints de resposta e encaminhamento e não repete POST incerto'
   expect(fetcher).toHaveBeenCalledTimes(3);
 });
 
+it('leitura compartilhada por unidade não concede envio nem libera outras caixas ou unidades',async()=>{
+  const owner={...await h.d.sessions.resolveContext(9001,1,'owner'),identitySource:'possebon' as const};
+  const original=await h.d.sessions.resolveContext(9004,1,'reader');
+  const reader={...original,identitySource:'possebon' as const};
+  const outside={...await h.d.sessions.resolveContext(9003,2,'outside'),identitySource:'possebon' as const};
+  const config={graph_sync:true,graph_auth:'app_only',username:'shared@example.com',tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d',graph_client_id:'b047f728-7449-4db8-8128-8e25ce6d7f7d'};
+  const created=await admin.post('/admin/email/accounts',{kind:'email_graph',label:'Compartilhada',unit_id:1,allowed_user_ids:[9001],config,secret:'fixture-app'});
+  expect(created.status).toBe(201);
+  const id=created.json.id;
+  const privateAccount=await admin.post('/admin/email/accounts',{kind:'email_graph',label:'Privada',unit_id:1,allowed_user_ids:[9001],config:{...config,username:'private@example.com'},secret:'fixture-app'});
+  expect(privateAccount.status).toBe(201);
+  await h.d.email.actions.setSending(owner,id,true);
+  expect((await h.d.email.live.accounts(reader)).some(a=>a.id===id)).toBe(false);
+  await expect(h.d.email.setUnitRead(reader,id,true)).rejects.toThrow();
+  await h.d.email.setUnitRead(owner,id,true);
+  const available=await h.d.email.live.accounts(reader);
+  expect(available.find(a=>a.id===id)?.sendingEnabled).toBe(false);
+  expect(available.some(a=>a.id===privateAccount.json.id)).toBe(false);
+  expect((await h.d.email.readableGraphAccounts(reader)).some(a=>a.id===id)).toBe(true);
+  expect(await h.d.email.readGraph(reader,id)).toMatchObject({messages:[]});
+  expect((await h.d.email.live.accounts(owner)).find(a=>a.id===id)?.sendingEnabled).toBe(true);
+  await expect(h.d.email.live.open(outside,id)).rejects.toThrow();
+  await expect(h.d.email.live.open(original,id)).rejects.toThrow();
+  const conv=await h.d.conversations.create(reader,'Email leitura compartilhada');
+  await expect(h.d.email.actions.propose(reader,conv.id,randomUUID(),{accountId:id,kind:'new',to:['recipient@example.com'],subject:'Teste',body:'Não enviar'})).rejects.toThrow(/somente de leitura/);
+  const fake=await h.d.email.live.open(reader,id);
+  expect(h.d.email.canUserSend(reader,{...fake.account,config:{...fake.account.config,graph_send_user_ids:undefined,graph_send_group_ids:undefined},allowed_user_ids:[9004]})).toBe(false);
+  await h.d.email.setUnitRead(owner,id,false);
+  expect((await h.d.email.live.accounts(reader)).some(a=>a.id===id)).toBe(false);
+});
+
 async function upload(sourceId: string, name: string, content: string | Buffer) {
   const boundary = '----ada' + Math.random().toString(16).slice(2);
   const body = Buffer.concat([
