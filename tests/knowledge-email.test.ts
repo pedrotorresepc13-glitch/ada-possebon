@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setup, type Client, type Harness } from './helpers.ts';
+import { graphMailPage } from '../apps/api/src/services/graph-mail.ts';
 
 let h: Harness;
 let admin: Client;
@@ -68,6 +69,39 @@ it('Graph application-only usa caixa explícita, segredo cifrado e mantém a ACL
     expect((await gB.get(base+'/messages')).status).toBe(404);
     expect((await admin.get(base+'/messages')).status).toBe(404);
   } finally { vi.unstubAllGlobals(); }
+});
+
+it('Graph preserves real OData inbox cursors for the configured mailbox', async () => {
+  const mailbox = 'fixture@example.com';
+  const input = {mailbox, tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d', clientId:'fixture', clientSecret:'fixture'};
+  const cursor = "https://graph.microsoft.com/v1.0/users/fixture@example.com/mailFolders('inbox')/messages/delta?$skiptoken=opaque%2Bvalue";
+  const finalCursor = cursor.replace('$skiptoken', '$deltatoken');
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+    .mockResolvedValueOnce(Response.json({value:[{id:'one'}], '@odata.nextLink':cursor}))
+    .mockResolvedValueOnce(Response.json({access_token:'fixture'}))
+    .mockResolvedValueOnce(Response.json({value:[{id:'two'}], '@odata.deltaLink':finalCursor}));
+  const first = await graphMailPage(input, fetcher);
+  expect(first.cursor).toBe(cursor);
+  const second = await graphMailPage({...input,cursor:first.cursor}, fetcher);
+  expect(String(fetcher.mock.calls[3]?.[0])).toBe(cursor);
+  expect(second.cursor).toBe(finalCursor);
+});
+
+it('Graph rejects cursor for other mailbox, origin or endpoint before requesting a token', async () => {
+  const input = {mailbox:'fixture@example.com', tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d', clientId:'fixture', clientSecret:'fixture'};
+  const fetcher = vi.fn<typeof fetch>();
+  for (const cursor of [
+    "https://graph.microsoft.com/v1.0/users/other@example.com/mailFolders('inbox')/messages/delta",
+    "https://graph.microsoft.com.evil.example/v1.0/users/fixture@example.com/mailFolders('inbox')/messages/delta",
+    "https://graph.microsoft.com/v1.0/users/fixture@example.com/mailFolders('sentitems')/messages/delta",
+    "https://graph.microsoft.com/v1.0/me/mailFolders('inbox')/messages/delta",
+    "https://graph.microsoft.com/v1.0/users/fixture@example.com/mailFolders('inbox')/messages",
+    "https://graph.microsoft.com/v1.0/users/fixture@example.com/mailFolders/inbox/messages/delta#fragment"
+  ]) {
+    await expect(graphMailPage({...input,cursor},fetcher)).rejects.toThrow('Cursor Microsoft Graph inválido.');
+  }
+  expect(fetcher).not.toHaveBeenCalled();
 });
 
 async function upload(sourceId: string, name: string, content: string | Buffer) {
