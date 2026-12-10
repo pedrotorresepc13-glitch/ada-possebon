@@ -19,9 +19,15 @@ export type GraphMessage = z.infer<typeof Message>;
 function deltaUrl(value: string, mailbox?: string): URL {
   const url = new URL(value);
   const path = decodeURIComponent(url.pathname).toLowerCase();
-  const prefix = mailbox ? '/v1.0/users/' + mailbox.toLowerCase() + '/mailfolders/' : '/v1.0/me/mailfolders/';
+  const prefix = mailbox ? '/v1.0/users/' + mailbox.toLowerCase() : '/v1.0/me';
+  const suffix = path.startsWith(prefix + '/') ? path.slice(prefix.length) : '';
+  // Graph returns OData key syntax in nextLink/deltaLink even when the
+  // initial request uses slash syntax. Never change the opaque cursor.
+  const validFolder = suffix === "/mailfolders('inbox')/messages/delta" ||
+    (mailbox ? suffix === '/mailfolders/inbox/messages/delta'
+      : /^\/mailfolders\/[^/]+\/messages\/delta$/.test(suffix));
   if (url.origin !== 'https://graph.microsoft.com' || url.username || url.password ||
-      url.hash || !path.startsWith(prefix) || !/^[^/]+\/messages\/delta$/.test(path.slice(prefix.length))) {
+      url.hash || !validFolder) {
     throw new Error('Cursor Microsoft Graph inválido.');
   }
   return url;
