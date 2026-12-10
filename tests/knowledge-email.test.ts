@@ -44,6 +44,32 @@ it('sincroniza prévias do Microsoft Graph com cursor, criptografia e ACL da cai
   }
 });
 
+it('Graph application-only usa caixa explícita, segredo cifrado e mantém a ACL', async () => {
+  const mailbox = 'fixture@example.com';
+  const endpoint = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(mailbox) + '/mailFolders/inbox/messages/delta';
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({access_token:'app-fixture'}))
+    .mockResolvedValueOnce(Response.json({value:[{id:'app-m1',subject:'Mensagem app'}], '@odata.deltaLink':endpoint+'?$deltatoken=fixture'}));
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    const a = await admin.post('/admin/email/accounts', {
+      kind:'email_graph', label:'Caixa application-only', unit_id:1, allowed_user_ids:[9002],
+      config:{graph_sync:true,graph_auth:'app_only',username:mailbox,tenant:'b047f728-7449-4db8-8128-8e25ce6d7f7d',graph_client_id:'b047f728-7449-4db8-8128-8e25ce6d7f7d'},
+      secret:'app-secret-fixture'
+    });
+    expect(a.status).toBe(201);
+    expect(a.body).not.toContain('app-secret-fixture');
+    const base = '/email/accounts/' + a.json.id;
+    expect((await admin.post('/admin'+base+'/sync',{})).json).toEqual({synchronized:1,stored:1});
+    expect(String(fetcher.mock.calls[0]?.[1]?.body)).toContain('grant_type=client_credentials');
+    expect(String(fetcher.mock.calls[0]?.[1]?.body)).not.toContain('refresh_token');
+    expect(String(fetcher.mock.calls[1]?.[0])).toContain(endpoint);
+    expect((await gA.get(base+'/messages')).json.messages).toMatchObject([{subject:'Mensagem app'}]);
+    expect((await gB.get(base+'/messages')).status).toBe(404);
+    expect((await admin.get(base+'/messages')).status).toBe(404);
+  } finally { vi.unstubAllGlobals(); }
+});
+
 async function upload(sourceId: string, name: string, content: string | Buffer) {
   const boundary = '----ada' + Math.random().toString(16).slice(2);
   const body = Buffer.concat([
